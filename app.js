@@ -1,11 +1,12 @@
-/* Novanta 2.0 | Frontend PWA standalone, dati reali solo tramite Supabase / PitchAPI. */
+/* Novanta 3.0 | Frontend PWA standalone, dati reali solo tramite Supabase / PitchAPI. */
 (() => {
   'use strict';
   const CONF = window.NOVANTA_CONFIG || {};
   const API = String(CONF.endpoint || '').trim().replace(/\/$/, '');
+  const PROB_API = String(CONF.probabilityEndpoint || (API.endsWith('/novanta') ? API.replace(/\/novanta$/, '/novanta-prob') : '')).trim().replace(/\/$/, '');
   const ONESIGNAL_ID = String(CONF.oneSignalAppId || '').trim();
   const SECTIONS = [
-    ['events', 'Eventi'], ['stats', 'Statistiche'], ['lineups', 'Formazioni'],
+    ['events', 'Eventi'], ['probabilities', 'Probabilità'], ['stats', 'Statistiche'], ['lineups', 'Formazioni'],
     ['shots', 'Tiri'], ['advanced', 'Analisi'], ['heatmaps', 'Heatmap'], ['players', 'Giocatori'],
   ];
   const LEAGUES = {
@@ -38,7 +39,7 @@
     favorites: new Set(Array.isArray(savedF) ? savedF.filter(isMatchId) : []),
     known: read('novanta:pitch:known', {}), coverage: null, lastFetched: null,
     error: '', stale: false, busy: false, section: 'events', activeMatch: null,
-    sectionData: {}, heatIndex: 0, notifyEnabled: !!read('novanta:pitch:push', false),
+    sectionData: {}, heatIndex: 0, replayIndex: null, notifyEnabled: !!read('novanta:pitch:push', false),
     prefs: { kickoff: true, goal: true, red: true, halftime: false, final: true, ...read('novanta:pitch:prefs', {}) },
   };
   let seq = 0, sectionSeq = 0, toastTimer, onesignalPromise;
@@ -181,7 +182,7 @@
   async function openMatch(id) {
     const m = state.fixtures.find((x) => x.id === id) || state.known[id];
     if (!m) return showToast('Apri prima il giorno della partita.');
-    state.activeMatch = id; state.section = 'events'; state.sectionData = {}; state.heatIndex = 0;
+    state.activeMatch = id; state.section = 'events'; state.sectionData = {}; state.heatIndex = 0; state.replayIndex = null;
     $('#sheet-backdrop').classList.remove('hidden'); $('#detail-sheet').classList.remove('hidden');
     const displayScore = m.home_score != null && m.away_score != null ? `${m.home_score} – ${m.away_score}` : clockTime(m.kickoff_utc);
     $('#detail-content').innerHTML = `<div class="sheet-kicker">${h(LEAGUES[m.league_key] || m.league_name || '')}</div>
@@ -198,6 +199,7 @@
     state.section = section;
     document.querySelectorAll('[data-section]').forEach((el) => el.classList.toggle('active', el.dataset.section === section));
     const content = $('#section-content'); if (!content) return;
+    if (section === 'probabilities') return loadProbabilities();
     if (Object.prototype.hasOwnProperty.call(state.sectionData, section)) return renderSection(section, state.sectionData[section]);
     content.innerHTML = '<p class="help-text">Caricamento dati della partita…</p>';
     const currentId = state.activeMatch, currentSeq = ++sectionSeq;
@@ -207,8 +209,61 @@
       state.sectionData[section] = result.data || null;
       renderSection(section, result.data);
     } catch (e) {
-      if (state.activeMatch === currentId && state.section === section) content.innerHTML = noData(`Dati non disponibili: ${e.message}`);
+      if (state.activeMatch === currentId && state.section === section && currentSeq === sectionSeq) content.innerHTML = noData(`Dati non disponibili: ${e.message}`);
     }
+  }
+  // Novanta 3.0: probabilità centralizzate su una seconda funzione, senza toccare notifiche e preferiti.
+  async function loadProbabilities({quiet=false}={}) {
+    const id=state.activeMatch, ticket=++sectionSeq, node=$('#section-content');
+    if(!node||!id||state.section!=='probabilities')return;
+    if(!PROB_API){node.innerHTML=noData('Funzione novanta-prob non configurata. Consulta la guida 3.0.');return;}
+    if(!quiet||!state.sectionData.probabilities)node.innerHTML='<p class="help-text">Calcolo delle probabilità…</p>';
+    const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),35000);
+    try{
+      const url=new URL(PROB_API);url.searchParams.set('action','probabilities');url.searchParams.set('id',id);
+      const res=await fetch(url,{cache:'no-store',signal:controller.signal});
+      const result=await res.json().catch(()=>({}));if(!res.ok||result.ok!==true)throw new Error(result.error||`HTTP ${res.status}`);
+      if(id!==state.activeMatch||state.section!=='probabilities'||ticket!==sectionSeq)return;
+      state.sectionData.probabilities=result;renderProbabilities(result);
+      // Aggiorna il risultato nell'intestazione solo da un punteggio corrente verificato.
+      if(result.mode==='live'&&result.prediction?.score&&!result.stale){const s=result.prediction.score;$('#detail-content .detail-result').textContent=`${s[0]} – ${s[1]}`;}
+    }catch(e){if(id!==state.activeMatch||state.section!=='probabilities'||ticket!==sectionSeq)return;
+      if(state.sectionData.probabilities){renderProbabilities({...state.sectionData.probabilities,stale:true,notice:'Aggiornamento non riuscito: '+e.message});}
+      else node.innerHTML=noData('Probabilità non disponibili: '+e.message)+'<button class="prob-refresh" id="prob-refresh">Riprova</button>';}finally{clearTimeout(timeout);}
+  }
+  const probPct=p=>typeof p==='number'&&Number.isFinite(p)?p>0&&p<.005?'&lt;1%':p<1&&p>.995?'&gt;99%':Math.round(Math.max(0,Math.min(1,p))*100)+'%':'—';
+  const roundedLabel=(v,p)=>v==='0%'&&p>0?'&lt;1%':v==='100%'&&p<1?'&gt;99%':v;
+  function rounded100(values){if(!Array.isArray(values)||values.length!==3||values.some(v=>!Number.isFinite(v)||v<0))return ['—','—','—'];const sum=values.reduce((a,b)=>a+b,0);if(!sum)return ['—','—','—'];const exact=values.map(v=>100*v/sum),floor=exact.map(Math.floor);let left=100-floor.reduce((a,b)=>a+b,0);const order=[0,1,2].sort((a,b)=>(exact[b]-floor[b])-(exact[a]-floor[a]));for(let i=0;i<left;i++)floor[order[i%3]]++;return floor.map(v=>v+'%');}
+  const pc=['#d0f476','#a4a8b1','#8caaf8'];
+  function probabilityTriplet(p,labels){const r=rounded100(p);return `<div class="prob-triplet">${labels.map((v,i)=>`<div><strong style="color:${pc[i]}">${roundedLabel(r[i],p[i])}</strong><span>${h(v)}</span></div>`).join('')}</div><div class="prob-stack" aria-hidden="true">${p.map((v,i)=>`<span style="background:${pc[i]};flex:${Number.isFinite(v)?Math.max(0,v):0}"></span>`).join('')}</div>`;}
+  function probRows(labels,values){return labels.map((label,i)=>`<div class="prob-row"><span>${h(label)}</span><strong>${probPct(values?.[i])}</strong></div>`).join('');}
+  function probGraph(history,names,replay=false){const points=(Array.isArray(history)?history:[]).filter(v=>Number.isFinite(v.minute)&&Array.isArray(v.outcome)&&v.outcome.length===3&&v.outcome.every(Number.isFinite));if(points.length<2)return '<p class="data-note">Lo storico si popola con le osservazioni effettive del monitor. Non vengono inventati punti mancanti.</p>';
+    // L'asse x usa i minuti di gioco, non la distanza fra i punti.
+    const byMin=new Map();for(const p of points)byMin.set(p.minute,p);const sorted=[...byMin.values()].sort((a,b)=>a.minute-b.minute);const X=m=>28+clampProb(m/90)*294,Y=p=>12+(1-clampProb(p))*112;
+    const grid=[0,.25,.5,.75,1].map(v=>`<line x1="28" x2="322" y1="${Y(v)}" y2="${Y(v)}" stroke="#41434a" stroke-dasharray="3 4"/><text x="23" y="${Y(v)+3}" fill="#90939e" font-size="8" text-anchor="end">${Math.round(v*100)}</text>`).join('');
+    const series=[0,1,2].map(i=>`<polyline fill="none" stroke="${pc[i]}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="${sorted.map(p=>`${X(p.minute).toFixed(2)},${Y(p.outcome[i]).toFixed(2)}`).join(' ')}"/>${sorted.map(p=>`<circle cx="${X(p.minute).toFixed(2)}" cy="${Y(p.outcome[i]).toFixed(2)}" r="1.7" fill="${pc[i]}"/>`).join('')}`).join('');
+    return `<svg class="prob-chart" viewBox="0 0 334 148" role="img" aria-label="Grafico ${replay?'retrospettivo':'delle previsioni registrate'} per minuto">${grid}${series}${[0,15,30,45,60,75,90].map(t=>`<text x="${X(t)}" y="143" font-size="8" text-anchor="middle" fill="#a4a8b1">${t}'</text>`).join('')}</svg><div class="prob-legend">${names.map((n,i)=>`<span><i style="background:${pc[i]}"></i>${h(n)}</span>`).join('')}</div><p class="data-note">${replay?'Ricostruzione a posteriori, non previsione archiviata.':'Solo punti realmente salvati; le linee collegano le osservazioni disponibili.'}</p>`;
+  }
+  function clampProb(p){return Math.max(0,Math.min(1,p));}
+  function renderProbabilities(d){const node=$('#section-content');if(!node)return;const f=d.fixture||state.known[state.activeMatch]||{},names=[f.home_team||'Casa','Pareggio',f.away_team||'Ospite'];const replay=d.mode==='replay',finished=d.mode==='finished';
+    let p=d.prediction;let replayControls='';const history=Array.isArray(d.history)?d.history:[];
+    if(replay&&Array.isArray(d.replay)&&d.replay.length){let idx=Number.isInteger(state.replayIndex)?state.replayIndex:d.replay.findIndex(x=>x.minute===60);idx=Math.max(0,Math.min(d.replay.length-1,idx<0?0:idx));state.replayIndex=idx;p=d.replay[idx];replayControls=`<div class="prob-replay"><label for="prob-replay">Minuto della ricostruzione</label><select class="heat-select" id="prob-replay">${d.replay.map((r,i)=>`<option value="${i}" ${i===idx?'selected':''}>${h(r.minute)}′ · ${h(r.score?.join(' – '))}</option>`).join('')}</select></div>`;}
+    const header=`<div class="prob-top"><div><div class="prob-kicker">MODELLO NOVANTA</div><h3>Probabilità<span class="green-period">.</span></h3></div><button class="prob-refresh" id="prob-refresh" aria-label="Aggiorna probabilità">Aggiorna</button></div><p class="prob-note ${d.stale?'warn':''}">${h(d.notice||'Stime statistiche, non certezze.')}${d.stale?' · Dato non recente.':''}</p>`;
+    if(d.mode==='unavailable'){node.innerHTML=header+noData('Previsioni non disponibili per questo stato della partita.');return;}
+    if(finished){const last=history.at(-1);node.innerHTML=header+`<div class="prob-panel"><div class="prob-kicker">ULTIMA PREVISIONE REGISTRATA${last?' · '+h(last.minute)+'′':''}</div>${last?.outcome?probabilityTriplet(last.outcome,names):''}<p class="data-note">Il risultato finale è già noto. Non viene mostrato come una nuova previsione.</p></div><div class="prob-panel"><h4>Andamento durante la partita</h4>${probGraph(history,names)}</div>`;return;}
+    if(!p||!Array.isArray(p.outcome)||!Array.isArray(p.next)){node.innerHTML=header+noData('Stima non disponibile.');return;}
+    const model=d.model||{},trained=model.kind==='trained',modelText=trained?(p.validated?'Modello storico testato':'Modello storico · dati ridotti / non validato per questo stato'):'Modello iniziale · non calibrato';const chosen=model.testing?.[model.selected];
+    const nextR=rounded100(p.next);const nextLabels=[names[0],names[2],'Nessun altro gol'];
+    const facts=[['Gol futuri attesi',p.lambda?.map(v=>fmt(v,2)).join(' / ')],['xG accumulati',p.xg?.map(v=>fmt(v,2)).join(' / ')],['xG ultimi 15′',p.recent?.map(v=>fmt(v,2)).join(' / ')],['Espulsioni',p.reds?.join(' / ')],['Rating Elo',p.ratings?.map(v=>v==null?'—':fmt(v,0)).join(' / ')]];
+    node.innerHTML=header+replayControls+`<div class="prob-meta"><span>${h(d.mode==='prematch'?'Pre-partita':`${p.minute}′ · ${p.score.join(' – ')}`)}</span><span>${h(modelText)}</span></div>
+      <div class="prob-panel"><h4>Esito finale · 90 minuti</h4>${probabilityTriplet(p.outcome,names)}</div>
+      <div class="prob-panel"><h4>Prossimo gol</h4>${nextLabels.map((label,i)=>`<div class="prob-bar-row"><span>${h(label)}</span><div class="prob-bar"><i style="width:${100*clampProb(p.next[i])}%;background:${[pc[0],pc[2],pc[1]][i]}"></i></div><strong>${roundedLabel(nextR[i],p.next[i])}</strong></div>`).join('')}</div>
+      <div class="prob-panel"><h4>Gol rimanenti</h4>${probRows(['Almeno 1 gol','Almeno 2 gol','Almeno 3 gol','Almeno 4 gol'],p.more)}<div class="prob-rule"></div>${probRows([names[0]+' segna ancora',names[2]+' segna ancora','Entrambe segnano ancora'],[...p.team_more,p.both_more])}${p.comeback!=null?probRows(['Rimonta con vittoria della squadra in svantaggio'],[p.comeback]):''}</div>
+      <div class="prob-panel"><h4>Gol entro</h4><div class="prob-tiles three">${[5,10,15].map((t,i)=>`<div><strong>${probPct(p.windows?.[i])}</strong><span>${t} min*</span></div>`).join('')}</div><p class="data-note">* Entro il tempo regolamentare rimanente, se inferiore.</p></div>
+      <div class="prob-panel"><h4>Risultati esatti più probabili</h4><div class="prob-tiles four">${(p.exact||[]).map(x=>`<div><strong>${h(x.home)}–${h(x.away)}</strong><span>${probPct(x.p)}</span></div>`).join('')}</div></div>
+      <div class="prob-panel"><h4>Andamento delle probabilità</h4>${probGraph(history,names,replay)}</div>
+      <details class="prob-panel prob-method"><summary>Dati, modello e qualità</summary><p class="data-note">Casa / Ospite · ${h(p.quality||'')}. ${h(modelText)}. Le stime derivano da un modello Poisson dei gol futuri; non usano quote bookmaker.</p>${facts.map(([label,value])=>`<div class="prob-row"><span>${h(label)}</span><strong>${h(value??'Non disponibile')}</strong></div>`).join('')}
+      ${trained&&chosen?`<p class="data-note">Partite con xG: ${h(model.n)} · Addestramento ${h(model.split?.train)} · Validazione ${h(model.split?.validation)} · Test ${h(model.split?.test)}. Sul test cronologico: log loss 1X2 ${fmt(chosen.log_loss,3)}; Brier 1X2 ${fmt(chosen.brier,3)}; log loss prossimo gol ${fmt(chosen.next_log_loss,3)}. Più bassi sono meglio. Non misurano la precisione della singola partita.</p>`:'<p class="data-note">Nessun backtest reale disponibile per questa stima. I coefficienti iniziali sono ipotesi e non vanno interpretati come probabilità calibrate.</p>'}<p class="data-note">${d.source_at?'Fonte live '+h(clockTime(d.source_at))+' · ':''}${d.fetched_at?'Calcolo '+h(clockTime(d.fetched_at))+' · ':''}Valori arrotondati; le stime estreme non sono certezze. Aggiornamento ogni 3 minuti con la scheda aperta. Escluse qualificazioni, supplementari e rigori.</p></details>`;
   }
   function eventText(e) {
     const type = String(e.event_type || e.type || '').toLowerCase();
@@ -398,8 +453,10 @@
       if (e.target.closest('#today-button')) return selectDate(romeDay());
       if (e.target.closest('#all-button')) { state.tab = 'all'; return renderList(); }
       if (e.target.closest('#retry-button')) return load();
+      if (e.target.closest('#prob-refresh')) return loadProbabilities();
     });
     document.addEventListener('change', (e) => {
+      if (e.target.id === 'prob-replay') { state.replayIndex=Number(e.target.value); return renderProbabilities(state.sectionData.probabilities); }
       if (e.target.id === 'heat-choice') { state.heatIndex = Number(e.target.value); return renderSection('heatmaps', state.sectionData.heatmaps); }
     });
     $('#prev-days').addEventListener('click', () => selectDate(offsetDay(state.date, -5)));
@@ -414,9 +471,9 @@
     $('#close-detail').addEventListener('click', closeSheets);
     $('#enable-push').addEventListener('click', enablePush);
     window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheets(); });
-    document.addEventListener('visibilitychange', () => { if (!document.hidden && API) load({silent:true}); });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && API) { load({silent:true}); if(state.activeMatch&&state.section==='probabilities')loadProbabilities({quiet:true}); } });
     // Refresh leggero: meno frequente di Sofascore, in linea con l'obiettivo.
-    setInterval(() => { if (!document.hidden && API && state.date === romeDay()) load({silent:true}); }, 180000);
+    setInterval(() => { if (!document.hidden && API) { if(state.date === romeDay())load({silent:true}); if(state.activeMatch&&state.section==='probabilities'&&!['replay','finished'].includes(state.sectionData.probabilities?.mode))loadProbabilities({quiet:true}); } }, 180000);
   }
   async function init() {
     attachEvents(); render();
